@@ -41,6 +41,18 @@ type Edge struct {
 	To string
 }
 
+// ConditionalEdge represents a conditional edge in the message graph.
+type ConditionalEdge struct {
+	// From is the name of the node from which the edge originates.
+	From string
+
+	// Path is the function that determines the next node based on the current state.
+	Path func(ctx context.Context, state []llms.MessageContent) (string, error)
+
+	// PathMap is an optional mapping of path results to node names.
+	PathMap map[string]string
+}
+
 // MessageGraph represents a message graph.
 type MessageGraph struct {
 	// nodes is a map of node names to their corresponding Node objects.
@@ -49,6 +61,9 @@ type MessageGraph struct {
 	// edges is a slice of Edge objects representing the connections between nodes.
 	edges []Edge
 
+	// conditionalEdges is a slice of ConditionalEdge objects representing conditional connections.
+	conditionalEdges []ConditionalEdge
+
 	// entryPoint is the name of the entry point node in the graph.
 	entryPoint string
 }
@@ -56,7 +71,9 @@ type MessageGraph struct {
 // NewMessageGraph creates a new instance of MessageGraph.
 func NewMessageGraph() *MessageGraph {
 	return &MessageGraph{
-		nodes: make(map[string]Node),
+		nodes:            make(map[string]Node),
+		edges:            []Edge{},
+		conditionalEdges: []ConditionalEdge{},
 	}
 }
 
@@ -73,6 +90,17 @@ func (g *MessageGraph) AddEdge(from, to string) {
 	g.edges = append(g.edges, Edge{
 		From: from,
 		To:   to,
+	})
+}
+
+// AddConditionalEdge adds a conditional edge from the source node.
+// The path function determines the next node based on the current state.
+// If pathMap is provided, the result of path function will be mapped to actual node names.
+func (g *MessageGraph) AddConditionalEdge(source string, path func(ctx context.Context, state []llms.MessageContent) (string, error), pathMap map[string]string) {
+	g.conditionalEdges = append(g.conditionalEdges, ConditionalEdge{
+		From:    source,
+		Path:    path,
+		PathMap: pathMap,
 	})
 }
 
@@ -101,8 +129,6 @@ func (g *MessageGraph) Compile() (*Runnable, error) {
 
 // Invoke executes the compiled message graph with the given input messages.
 // It returns the resulting messages and an error if any occurs during the execution.
-// Invoke executes the compiled message graph with the given input messages.
-// It returns the resulting messages and an error if any occurs during the execution.
 func (r *Runnable) Invoke(ctx context.Context, messages []llms.MessageContent) ([]llms.MessageContent, error) {
 	state := messages
 	currentNode := r.graph.entryPoint
@@ -123,6 +149,43 @@ func (r *Runnable) Invoke(ctx context.Context, messages []llms.MessageContent) (
 			return nil, fmt.Errorf("error in node %s: %w", currentNode, err)
 		}
 
+		// First check for conditional edges
+		foundConditional := false
+		for _, condEdge := range r.graph.conditionalEdges {
+			if condEdge.From == currentNode {
+				// Execute the conditional path function
+				pathResult, err := condEdge.Path(ctx, state)
+				if err != nil {
+					return nil, fmt.Errorf("error in conditional edge from %s: %w", currentNode, err)
+				}
+
+				// Apply path mapping if provided
+				nextNode := pathResult
+				if condEdge.PathMap != nil {
+					if mappedNode, ok := condEdge.PathMap[pathResult]; ok {
+						nextNode = mappedNode
+					}
+				}
+
+				if nextNode == END {
+					currentNode = END
+				} else {
+					// Verify the target node exists
+					if _, ok := r.graph.nodes[nextNode]; !ok {
+						return nil, fmt.Errorf("%w: %s (target of conditional edge from %s)", ErrNodeNotFound, nextNode, currentNode)
+					}
+					currentNode = nextNode
+				}
+				foundConditional = true
+				break
+			}
+		}
+
+		if foundConditional {
+			continue
+		}
+
+		// If no conditional edge found, check for regular edges
 		foundNext := false
 		for _, edge := range r.graph.edges {
 			if edge.From == currentNode {
