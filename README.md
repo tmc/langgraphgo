@@ -9,6 +9,8 @@
 This is a simple example of how to use the library to create a simple chatbot that uses OpenAI to generate responses.
 
 ```go
+package main
+
 import (
 	"context"
 	"fmt"
