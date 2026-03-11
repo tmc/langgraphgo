@@ -66,3 +66,56 @@ func main() {
 	// [{human [{What is 1 + 1?}]} {ai [{1 + 1 equals 2.}]}]
 }
 ```
+
+## Conditional Edges
+
+Conditional edges allow you to route to different nodes based on the current state. This is useful for building agents that need to make decisions.
+
+```go
+func main() {
+	g := graph.NewMessageGraph()
+
+	// Define nodes
+	g.AddNode("classifier", func(ctx context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+		return state, nil
+	})
+	g.AddNode("handler_a", func(ctx context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+		return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Handled by A")), nil
+	})
+	g.AddNode("handler_b", func(ctx context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+		return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Handled by B")), nil
+	})
+
+	// Define routing function
+	routeByContent := func(ctx context.Context, state []llms.MessageContent) string {
+		for _, msg := range state {
+			for _, part := range msg.Parts {
+				if textPart, ok := part.(llms.TextContent); ok {
+					if strings.Contains(textPart.Text, "option_a") {
+						return "route_a"
+					}
+				}
+			}
+		}
+		return "route_b"
+	}
+
+	// Add conditional edge with routing function and mapping
+	g.AddConditionalEdges("classifier", routeByContent, map[string]string{
+		"route_a": "handler_a",
+		"route_b": "handler_b",
+	})
+
+	g.AddEdge("handler_a", graph.END)
+	g.AddEdge("handler_b", graph.END)
+	g.SetEntryPoint("classifier")
+
+	runnable, _ := g.Compile()
+	res, _ := runnable.Invoke(context.Background(), []llms.MessageContent{
+		llms.TextParts(schema.ChatMessageTypeHuman, "I want option_a"),
+	})
+
+	fmt.Println(res)
+	// Output: routes to handler_a
+}
+```
