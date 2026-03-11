@@ -20,6 +20,9 @@ var (
 
 	// ErrNoOutgoingEdge is returned when no outgoing edge is found for a node.
 	ErrNoOutgoingEdge = errors.New("no outgoing edge found for node")
+
+	// ErrInvalidConditionResult is returned when a condition function returns an unmapped result.
+	ErrInvalidConditionResult = errors.New("condition returned unmapped result")
 )
 
 // Node represents a node in the message graph.
@@ -41,6 +44,18 @@ type Edge struct {
 	To string
 }
 
+// ConditionalEdge represents a conditional edge that routes based on state.
+type ConditionalEdge struct {
+	// From is the name of the node from which the edge originates.
+	From string
+
+	// Condition is a function that evaluates the current state and returns a routing key.
+	Condition func(ctx context.Context, state []llms.MessageContent) string
+
+	// Mapping maps routing keys returned by Condition to target node names.
+	Mapping map[string]string
+}
+
 // MessageGraph represents a message graph.
 type MessageGraph struct {
 	// nodes is a map of node names to their corresponding Node objects.
@@ -49,6 +64,9 @@ type MessageGraph struct {
 	// edges is a slice of Edge objects representing the connections between nodes.
 	edges []Edge
 
+	// conditionalEdges is a map of source node names to their ConditionalEdge.
+	conditionalEdges map[string]ConditionalEdge
+
 	// entryPoint is the name of the entry point node in the graph.
 	entryPoint string
 }
@@ -56,7 +74,8 @@ type MessageGraph struct {
 // NewMessageGraph creates a new instance of MessageGraph.
 func NewMessageGraph() *MessageGraph {
 	return &MessageGraph{
-		nodes: make(map[string]Node),
+		nodes:            make(map[string]Node),
+		conditionalEdges: make(map[string]ConditionalEdge),
 	}
 }
 
@@ -74,6 +93,29 @@ func (g *MessageGraph) AddEdge(from, to string) {
 		From: from,
 		To:   to,
 	})
+}
+
+// AddConditionalEdges adds a conditional edge from a node.
+// The condition function receives the current state and returns a routing key.
+// The mapping maps routing keys to target node names.
+//
+// Example:
+//
+//	g.AddConditionalEdges("classify", routeByCategory, map[string]string{
+//	    "refund":  "refund_handler",
+//	    "billing": "billing_handler",
+//	    "general": "general_handler",
+//	})
+func (g *MessageGraph) AddConditionalEdges(
+	from string,
+	condition func(ctx context.Context, state []llms.MessageContent) string,
+	mapping map[string]string,
+) {
+	g.conditionalEdges[from] = ConditionalEdge{
+		From:      from,
+		Condition: condition,
+		Mapping:   mapping,
+	}
 }
 
 // SetEntryPoint sets the entry point node name for the message graph.
@@ -124,11 +166,26 @@ func (r *Runnable) Invoke(ctx context.Context, messages []llms.MessageContent) (
 		}
 
 		foundNext := false
-		for _, edge := range r.graph.edges {
-			if edge.From == currentNode {
-				currentNode = edge.To
+
+		// Check conditional edges first
+		if condEdge, ok := r.graph.conditionalEdges[currentNode]; ok {
+			result := condEdge.Condition(ctx, state)
+			if nextNode, ok := condEdge.Mapping[result]; ok {
+				currentNode = nextNode
 				foundNext = true
-				break
+			} else {
+				return nil, fmt.Errorf("%w: %s (got %q)", ErrInvalidConditionResult, currentNode, result)
+			}
+		}
+
+		// Fall back to regular edges if no conditional edge was found
+		if !foundNext {
+			for _, edge := range r.graph.edges {
+				if edge.From == currentNode {
+					currentNode = edge.To
+					foundNext = true
+					break
+				}
 			}
 		}
 

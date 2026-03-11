@@ -137,6 +137,92 @@ func TestMessageGraph(t *testing.T) {
 			},
 			expectedError: errors.New("error in node node1: node error"),
 		},
+		{
+			name: "Conditional edge - route to handler_a",
+			buildGraph: func() *graph.MessageGraph {
+				g := graph.NewMessageGraph()
+				g.AddNode("classifier", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+					return append(state, llms.TextParts(schema.ChatMessageTypeAI, "classified")), nil
+				})
+				g.AddNode("handler_a", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+					return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Handler A")), nil
+				})
+				g.AddNode("handler_b", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+					return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Handler B")), nil
+				})
+				g.AddConditionalEdges("classifier", func(_ context.Context, _ []llms.MessageContent) string {
+					return "option_a"
+				}, map[string]string{
+					"option_a": "handler_a",
+					"option_b": "handler_b",
+				})
+				g.AddEdge("handler_a", graph.END)
+				g.AddEdge("handler_b", graph.END)
+				g.SetEntryPoint("classifier")
+				return g
+			},
+			inputMessages: []llms.MessageContent{llms.TextParts(schema.ChatMessageTypeHuman, "Input")},
+			expectedOutput: []llms.MessageContent{
+				llms.TextParts(schema.ChatMessageTypeHuman, "Input"),
+				llms.TextParts(schema.ChatMessageTypeAI, "classified"),
+				llms.TextParts(schema.ChatMessageTypeAI, "Handler A"),
+			},
+			expectedError: nil,
+		},
+		{
+			name: "Conditional edge - route to handler_b",
+			buildGraph: func() *graph.MessageGraph {
+				g := graph.NewMessageGraph()
+				g.AddNode("classifier", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+					return append(state, llms.TextParts(schema.ChatMessageTypeAI, "classified")), nil
+				})
+				g.AddNode("handler_a", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+					return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Handler A")), nil
+				})
+				g.AddNode("handler_b", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+					return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Handler B")), nil
+				})
+				g.AddConditionalEdges("classifier", func(_ context.Context, _ []llms.MessageContent) string {
+					return "option_b"
+				}, map[string]string{
+					"option_a": "handler_a",
+					"option_b": "handler_b",
+				})
+				g.AddEdge("handler_a", graph.END)
+				g.AddEdge("handler_b", graph.END)
+				g.SetEntryPoint("classifier")
+				return g
+			},
+			inputMessages: []llms.MessageContent{llms.TextParts(schema.ChatMessageTypeHuman, "Input")},
+			expectedOutput: []llms.MessageContent{
+				llms.TextParts(schema.ChatMessageTypeHuman, "Input"),
+				llms.TextParts(schema.ChatMessageTypeAI, "classified"),
+				llms.TextParts(schema.ChatMessageTypeAI, "Handler B"),
+			},
+			expectedError: nil,
+		},
+		{
+			name: "Conditional edge - invalid condition result",
+			buildGraph: func() *graph.MessageGraph {
+				g := graph.NewMessageGraph()
+				g.AddNode("classifier", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+					return state, nil
+				})
+				g.AddNode("handler_a", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+					return state, nil
+				})
+				g.AddConditionalEdges("classifier", func(_ context.Context, _ []llms.MessageContent) string {
+					return "unknown_route"
+				}, map[string]string{
+					"option_a": "handler_a",
+				})
+				g.SetEntryPoint("classifier")
+				return g
+			},
+			inputMessages:  []llms.MessageContent{llms.TextParts(schema.ChatMessageTypeHuman, "Input")},
+			expectedOutput: nil,
+			expectedError:  fmt.Errorf("%w: classifier (got %q)", graph.ErrInvalidConditionResult, "unknown_route"),
+		},
 	}
 
 	for _, tc := range testCases {
