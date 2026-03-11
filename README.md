@@ -119,3 +119,61 @@ func main() {
 	// Output: routes to handler_a
 }
 ```
+
+## Max Iterations
+
+To prevent infinite loops in cyclic graphs, you can set a maximum number of iterations. The default is 25.
+
+```go
+g := graph.NewMessageGraph()
+g.SetMaxIterations(100) // Allow up to 100 iterations
+```
+
+When the limit is exceeded, `Invoke` returns `graph.ErrMaxIterationsExceeded`.
+
+## Fan-Out / Fan-In (Parallel Execution)
+
+When multiple edges originate from a single node, the target nodes execute in parallel. Results are merged using a reducer function.
+
+```go
+g := graph.NewMessageGraph()
+
+g.AddNode("router", func(ctx context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+	return state, nil
+})
+g.AddNode("branch_a", func(ctx context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+	return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Result A")), nil
+})
+g.AddNode("branch_b", func(ctx context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+	return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Result B")), nil
+})
+g.AddNode("aggregator", func(ctx context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+	return state, nil
+})
+
+// Fan-out: router -> branch_a AND branch_b (parallel)
+g.AddEdge("router", "branch_a")
+g.AddEdge("router", "branch_b")
+
+// Fan-in: both branches -> aggregator
+g.AddEdge("branch_a", "aggregator")
+g.AddEdge("branch_b", "aggregator")
+
+g.AddEdge("aggregator", graph.END)
+g.SetEntryPoint("router")
+```
+
+### Custom Reducer
+
+By default, results from parallel branches are concatenated. You can provide a custom reducer:
+
+```go
+g.SetReducer(func(results [][]llms.MessageContent) []llms.MessageContent {
+	// Custom merge logic
+	var merged []llms.MessageContent
+	for _, r := range results {
+		merged = append(merged, r...)
+	}
+	return merged
+})
+```

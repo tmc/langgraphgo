@@ -223,6 +223,22 @@ func TestMessageGraph(t *testing.T) {
 			expectedOutput: nil,
 			expectedError:  fmt.Errorf("%w: classifier (got %q)", graph.ErrInvalidConditionResult, "unknown_route"),
 		},
+		{
+			name: "Max iterations exceeded",
+			buildGraph: func() *graph.MessageGraph {
+				g := graph.NewMessageGraph()
+				g.SetMaxIterations(3)
+				g.AddNode("node1", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+					return state, nil
+				})
+				g.AddEdge("node1", "node1") // cycle
+				g.SetEntryPoint("node1")
+				return g
+			},
+			inputMessages:  []llms.MessageContent{llms.TextParts(schema.ChatMessageTypeHuman, "Input")},
+			expectedOutput: nil,
+			expectedError:  fmt.Errorf("%w: 3", graph.ErrMaxIterationsExceeded),
+		},
 	}
 
 	for _, tc := range testCases {
@@ -262,4 +278,115 @@ func TestMessageGraph(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFanOutExecution(t *testing.T) {
+	t.Parallel()
+
+	g := graph.NewMessageGraph()
+	g.AddNode("router", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+		return state, nil
+	})
+	g.AddNode("branch_a", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+		return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Branch A")), nil
+	})
+	g.AddNode("branch_b", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+		return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Branch B")), nil
+	})
+	g.AddNode("aggregator", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+		return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Aggregated")), nil
+	})
+	g.AddEdge("router", "branch_a")
+	g.AddEdge("router", "branch_b")
+	g.AddEdge("branch_a", "aggregator")
+	g.AddEdge("branch_b", "aggregator")
+	g.AddEdge("aggregator", graph.END)
+	g.SetEntryPoint("router")
+
+	runnable, err := g.Compile()
+	if err != nil {
+		t.Fatalf("failed to compile: %v", err)
+	}
+
+	result, err := runnable.Invoke(context.Background(), []llms.MessageContent{
+		llms.TextParts(schema.ChatMessageTypeHuman, "Input"),
+	})
+	if err != nil {
+		t.Fatalf("failed to invoke: %v", err)
+	}
+
+	// Check that we have results from both branches (order may vary)
+	resultStr := fmt.Sprint(result)
+	if !stringContains(resultStr, "Branch A") {
+		t.Errorf("expected result to contain 'Branch A', got: %s", resultStr)
+	}
+	if !stringContains(resultStr, "Branch B") {
+		t.Errorf("expected result to contain 'Branch B', got: %s", resultStr)
+	}
+	if !stringContains(resultStr, "Aggregated") {
+		t.Errorf("expected result to contain 'Aggregated', got: %s", resultStr)
+	}
+}
+
+func TestCustomReducer(t *testing.T) {
+	t.Parallel()
+
+	g := graph.NewMessageGraph()
+
+	// Custom reducer that only keeps the first result
+	g.SetReducer(func(results [][]llms.MessageContent) []llms.MessageContent {
+		if len(results) > 0 {
+			return results[0]
+		}
+		return nil
+	})
+
+	g.AddNode("router", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+		return state, nil
+	})
+	g.AddNode("branch_a", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+		return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Branch A")), nil
+	})
+	g.AddNode("branch_b", func(_ context.Context, state []llms.MessageContent) ([]llms.MessageContent, error) {
+		return append(state, llms.TextParts(schema.ChatMessageTypeAI, "Branch B")), nil
+	})
+	g.AddEdge("router", "branch_a")
+	g.AddEdge("router", "branch_b")
+	g.AddEdge("branch_a", graph.END)
+	g.AddEdge("branch_b", graph.END)
+	g.SetEntryPoint("router")
+
+	runnable, err := g.Compile()
+	if err != nil {
+		t.Fatalf("failed to compile: %v", err)
+	}
+
+	result, err := runnable.Invoke(context.Background(), []llms.MessageContent{
+		llms.TextParts(schema.ChatMessageTypeHuman, "Input"),
+	})
+	if err != nil {
+		t.Fatalf("failed to invoke: %v", err)
+	}
+
+	// With custom reducer, we should only have one branch result
+	resultStr := fmt.Sprint(result)
+	hasBranchA := stringContains(resultStr, "Branch A")
+	hasBranchB := stringContains(resultStr, "Branch B")
+
+	// Should have exactly one branch, not both
+	if hasBranchA && hasBranchB {
+		t.Errorf("expected only one branch result with custom reducer, got both: %s", resultStr)
+	}
+	if !hasBranchA && !hasBranchB {
+		t.Errorf("expected at least one branch result, got: %s", resultStr)
+	}
+}
+
+func stringContains(s, substr string) bool {
+	for i := 0; i <= len(s)-len(substr); i++ {
+		if s[i:i+len(substr)] == substr {
+			return true
+		}
+	}
+	return false
 }

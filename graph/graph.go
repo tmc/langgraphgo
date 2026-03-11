@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/tmc/langchaingo/llms"
 )
@@ -23,6 +24,9 @@ var (
 
 	// ErrInvalidConditionResult is returned when a condition function returns an unmapped result.
 	ErrInvalidConditionResult = errors.New("condition returned unmapped result")
+
+	// ErrMaxIterationsExceeded is returned when the graph exceeds the maximum number of iterations.
+	ErrMaxIterationsExceeded = errors.New("max iterations exceeded")
 )
 
 // Node represents a node in the message graph.
@@ -44,6 +48,18 @@ type Edge struct {
 	To string
 }
 
+// Reducer is a function that merges multiple state results into one.
+type Reducer func(results [][]llms.MessageContent) []llms.MessageContent
+
+// defaultReducer concatenates all message slices.
+func defaultReducer(results [][]llms.MessageContent) []llms.MessageContent {
+	var merged []llms.MessageContent
+	for _, r := range results {
+		merged = append(merged, r...)
+	}
+	return merged
+}
+
 // ConditionalEdge represents a conditional edge that routes based on state.
 type ConditionalEdge struct {
 	// From is the name of the node from which the edge originates.
@@ -54,6 +70,12 @@ type ConditionalEdge struct {
 
 	// Mapping maps routing keys returned by Condition to target node names.
 	Mapping map[string]string
+}
+
+// nodeResult holds the result of a parallel node execution.
+type nodeResult struct {
+	state []llms.MessageContent
+	err   error
 }
 
 // MessageGraph represents a message graph.
@@ -69,6 +91,12 @@ type MessageGraph struct {
 
 	// entryPoint is the name of the entry point node in the graph.
 	entryPoint string
+
+	// maxIterations is the maximum number of iterations allowed before returning an error.
+	maxIterations int
+
+	// reducer is the function used to merge parallel execution results.
+	reducer Reducer
 }
 
 // NewMessageGraph creates a new instance of MessageGraph.
@@ -76,7 +104,19 @@ func NewMessageGraph() *MessageGraph {
 	return &MessageGraph{
 		nodes:            make(map[string]Node),
 		conditionalEdges: make(map[string]ConditionalEdge),
+		maxIterations:    25,
+		reducer:          defaultReducer,
 	}
+}
+
+// SetMaxIterations sets the maximum number of iterations allowed before returning an error.
+func (g *MessageGraph) SetMaxIterations(n int) {
+	g.maxIterations = n
+}
+
+// SetReducer sets a custom reducer function for merging parallel execution results.
+func (g *MessageGraph) SetReducer(fn Reducer) {
+	g.reducer = fn
 }
 
 // AddNode adds a new node to the message graph with the given name and function.
@@ -141,15 +181,101 @@ func (g *MessageGraph) Compile() (*Runnable, error) {
 	}, nil
 }
 
-// Invoke executes the compiled message graph with the given input messages.
-// It returns the resulting messages and an error if any occurs during the execution.
+// collectNextNodes returns all target nodes from a given node.
+func (r *Runnable) collectNextNodes(currentNode string, ctx context.Context, state []llms.MessageContent) ([]string, error) {
+	var nextNodes []string
+
+	// Check conditional edges first
+	if condEdge, ok := r.graph.conditionalEdges[currentNode]; ok {
+		result := condEdge.Condition(ctx, state)
+		if target, ok := condEdge.Mapping[result]; ok {
+			nextNodes = append(nextNodes, target)
+		} else {
+			return nil, fmt.Errorf("%w: %s (got %q)", ErrInvalidConditionResult, currentNode, result)
+		}
+	}
+
+	// Collect all regular edges
+	for _, edge := range r.graph.edges {
+		if edge.From == currentNode {
+			nextNodes = append(nextNodes, edge.To)
+		}
+	}
+
+	return nextNodes, nil
+}
+
+// executeFanOut executes multiple nodes in parallel and merges their results.
+func (r *Runnable) executeFanOut(ctx context.Context, state []llms.MessageContent, nodes []string) ([]llms.MessageContent, error) {
+	results := make(chan nodeResult, len(nodes))
+	var wg sync.WaitGroup
+
+	for _, nodeName := range nodes {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+
+			node, ok := r.graph.nodes[name]
+			if !ok {
+				results <- nodeResult{err: fmt.Errorf("%w: %s", ErrNodeNotFound, name)}
+				return
+			}
+
+			result, err := node.Function(ctx, state)
+			results <- nodeResult{state: result, err: err}
+		}(nodeName)
+	}
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var allResults [][]llms.MessageContent
+	for res := range results {
+		if res.err != nil {
+			return nil, res.err
+		}
+		allResults = append(allResults, res.state)
+	}
+
+	return r.graph.reducer(allResults), nil
+}
+
+// findFanInNode finds the common target node that all parallel branches point to.
+func (r *Runnable) findFanInNode(parallelNodes []string) string {
+	targetCounts := make(map[string]int)
+
+	for _, nodeName := range parallelNodes {
+		for _, edge := range r.graph.edges {
+			if edge.From == nodeName {
+				targetCounts[edge.To]++
+			}
+		}
+	}
+
+	for target, count := range targetCounts {
+		if count == len(parallelNodes) {
+			return target
+		}
+	}
+
+	return END
+}
+
 // Invoke executes the compiled message graph with the given input messages.
 // It returns the resulting messages and an error if any occurs during the execution.
 func (r *Runnable) Invoke(ctx context.Context, messages []llms.MessageContent) ([]llms.MessageContent, error) {
 	state := messages
 	currentNode := r.graph.entryPoint
+	iterations := 0
 
 	for {
+		iterations++
+		if iterations > r.graph.maxIterations {
+			return nil, fmt.Errorf("%w: %d", ErrMaxIterationsExceeded, r.graph.maxIterations)
+		}
+
 		if currentNode == END {
 			break
 		}
@@ -165,32 +291,26 @@ func (r *Runnable) Invoke(ctx context.Context, messages []llms.MessageContent) (
 			return nil, fmt.Errorf("error in node %s: %w", currentNode, err)
 		}
 
-		foundNext := false
-
-		// Check conditional edges first
-		if condEdge, ok := r.graph.conditionalEdges[currentNode]; ok {
-			result := condEdge.Condition(ctx, state)
-			if nextNode, ok := condEdge.Mapping[result]; ok {
-				currentNode = nextNode
-				foundNext = true
-			} else {
-				return nil, fmt.Errorf("%w: %s (got %q)", ErrInvalidConditionResult, currentNode, result)
-			}
+		// Collect all next nodes
+		nextNodes, err := r.collectNextNodes(currentNode, ctx, state)
+		if err != nil {
+			return nil, err
 		}
 
-		// Fall back to regular edges if no conditional edge was found
-		if !foundNext {
-			for _, edge := range r.graph.edges {
-				if edge.From == currentNode {
-					currentNode = edge.To
-					foundNext = true
-					break
-				}
-			}
-		}
-
-		if !foundNext {
+		if len(nextNodes) == 0 {
 			return nil, fmt.Errorf("%w: %s", ErrNoOutgoingEdge, currentNode)
+		}
+
+		if len(nextNodes) == 1 {
+			// Single path - continue normally
+			currentNode = nextNodes[0]
+		} else {
+			// Multiple paths - fan-out execution
+			state, err = r.executeFanOut(ctx, state, nextNodes)
+			if err != nil {
+				return nil, err
+			}
+			currentNode = r.findFanInNode(nextNodes)
 		}
 	}
 
